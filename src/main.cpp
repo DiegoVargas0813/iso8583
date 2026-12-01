@@ -26,7 +26,7 @@ int connect_authorizer(const sockaddr_in& authAddr) {
     int authorizerSocket = socket(AF_INET, SOCK_STREAM, 0);
 
     if (authorizerSocket == -1) {
-        perror("Authorizer socket");
+        logger.log("Authorizer", "Authorizer socket error");
         return -1;
     }
 
@@ -34,8 +34,7 @@ int connect_authorizer(const sockaddr_in& authAddr) {
     if (connect(authorizerSocket,
                 reinterpret_cast<const sockaddr*>(&authAddr),
                 sizeof(authAddr)) == -1) {
-
-        perror("Authorizer connect");
+        logger.log("Authorizer", "Authorizer connect error");
 
         // The connection failed, so release the socket.
         close(authorizerSocket);
@@ -43,7 +42,7 @@ int connect_authorizer(const sockaddr_in& authAddr) {
         return -1;
     }
 
-    std::cout << "Connected to authorizer!" << std::endl;
+    logger.log("Authorizer","Connected to authorizer!");
 
     return authorizerSocket;
 }
@@ -76,15 +75,13 @@ bool send_all(int socket, const char* data, size_t length) {
             if (errno == EINTR) {
                 continue;
             }
-
-            perror("send");
+            logger.log("Sender", "Send error");
             return false;
         }
 
         // A zero result means no progress was made.
         if (bytesSent == 0) {
-            std::cerr << "send returned 0. Connection may be closed."
-                      << std::endl;
+            logger.log("Sender", "Send return 0. Connection may be closed.");
             return false;
         }
 
@@ -95,11 +92,11 @@ bool send_all(int socket, const char* data, size_t length) {
     return true;
 }
 
-// --------------------------------------------------
-// Forward data in both directions between the client
-// and the authorizer.
-// Returns when either side disconnects or an error occurs.
-// --------------------------------------------------
+/*--------------------------------------------------
+Forward data in both directions between the client and the authorizer.
+Returns when either side disconnects or an error occurs.
+--------------------------------------------------
+*/ 
 void relay_data(int clientSocket, int authorizerSocket) {
 
     // Buffer used to temporarily store received bytes.
@@ -131,8 +128,7 @@ void relay_data(int clientSocket, int authorizerSocket) {
             if (errno == EINTR) {
                 continue;
             }
-
-            perror("poll");
+            logger.log("Worker", "poll error");
             break;
         }
 
@@ -177,12 +173,7 @@ void relay_data(int clientSocket, int authorizerSocket) {
         // Check the authorizer socket.
         if (sockets[1].revents & (POLLIN | POLLHUP)) {
 
-            ssize_t bytesReceived = recv(
-                authorizerSocket,
-                buffer,
-                sizeof(buffer),
-                0
-            );
+            ssize_t bytesReceived = recv(authorizerSocket,buffer,sizeof(buffer),0);
 
             if (bytesReceived > 0) {
 
@@ -197,7 +188,7 @@ void relay_data(int clientSocket, int authorizerSocket) {
             } else if (bytesReceived == 0) {
 
                 // recv() returning 0 means the authorizer disconnected.
-                logger.log("","Authorizer disconnected.");
+                logger.log("Worker","Authorizer disconnected.");
                 break;
 
             } else {
@@ -206,8 +197,7 @@ void relay_data(int clientSocket, int authorizerSocket) {
                     continue;
                 }
 
-                
-                perror("recv from authorizer");
+            logger.log("Worker","recv from authorizer");
                 break;
             }
         }
@@ -216,13 +206,12 @@ void relay_data(int clientSocket, int authorizerSocket) {
         if ((sockets[0].revents & (POLLERR | POLLNVAL)) ||
             (sockets[1].revents & (POLLERR | POLLNVAL))) {
 
-            std::cerr << "Socket error detected by poll()."
-                      << std::endl;
+            logger.log("Worker", "Socker error detected by poll()");
             break;
         }
     }
 
-    std::cout << "Relay session ended." << std::endl;
+    logger.log("Worker", "Relay session ended.");
 }
 
 int parse_address(const string& input, sockaddr_in& addr, const string& label ){
@@ -231,7 +220,7 @@ int parse_address(const string& input, sockaddr_in& addr, const string& label ){
     // Validate separator exists and is not at either end of the input.
     if(separator == string::npos || separator == 0 ||  separator == input.size() -1 || input.find(':', separator + 1) != std::string::npos){
 
-        cerr << "Invalid " << label  << " address format: " << input << endl;
+        logger.log("Command", "Invalid " + label + " address format: " + input);
         return false;
     }
 
@@ -248,7 +237,7 @@ int parse_address(const string& input, sockaddr_in& addr, const string& label ){
 
     // Validate the port
     if (errno == ERANGE || end == portText.c_str() || *end != '\0' || port < 1 || port > 65545){
-        cerr << "Invalid port in " << label << " address: " << portText << std::endl;
+        logger.log("Command","Invalid port in " + label + " address: " + portText);
         return false;
     }
 
@@ -259,9 +248,7 @@ int parse_address(const string& input, sockaddr_in& addr, const string& label ){
 
     // Convert the textual IP address into binary format.
     if (inet_pton(AF_INET, ip.c_str(), &addr.sin_addr) != 1) {
-
-        std::cerr << "Invalid IPv4 address in "
-                  << label << ": " << ip << std::endl;
+        logger.log("Command","Invalid IPv4 address in " + label + ": " + ip);
         return false;
     }
 
@@ -279,7 +266,7 @@ int parse_address(const string& input, sockaddr_in& addr, const string& label ){
 // --------------------------------------------------
 void handle_session(int clientSocket, sockaddr_in authAddr) {
 
-    logger.log("Listener","Client session started.");
+    logger.log("Worker","Client session started.");
 
     // Establish a dedicated authorizer connection.
     int authorizerSocket = connect_authorizer(authAddr);
@@ -288,9 +275,7 @@ void handle_session(int clientSocket, sockaddr_in authAddr) {
     // and terminate only this session.
     if (authorizerSocket == -1) {
 
-        std::cerr << "Could not connect to authorizer."
-                  << std::endl;
-
+        logger.log("Authorizer","Could not connect to authorizer.");
         close(clientSocket);
         return;
     }
@@ -302,7 +287,7 @@ void handle_session(int clientSocket, sockaddr_in authAddr) {
     close(authorizerSocket);
     close(clientSocket);
 
-    logger.log("Listener","Client session ended.");
+    logger.log("Worker","Client session ended.");
 }
 
 int main(int argc, char* argv[]){
@@ -324,6 +309,7 @@ int main(int argc, char* argv[]){
         return 1;
     }
 
+    
     cout << "Listening address: " << argv[1] << std::endl;
     cout << "Authorizer address: " << argv[2] << std::endl;
 
@@ -351,12 +337,12 @@ int main(int argc, char* argv[]){
     // Bind the socket to the configured IP and port
     bind(listener_socket, reinterpret_cast<sockaddr*>(&listenAddr),sizeof listenAddr);
 
-    cout << "Server bound to port 8500" << endl;
+    logger.log("Server","Server bound to port 8500");
 
     // Prepare to connect socket with a maximum amount of connections.
     listen(listener_socket, 64);
     
-    cout << "Server is listening..." << endl;
+    logger.log("","Server is listening...");
     
     // Constant listening
     while (true) {
@@ -390,7 +376,7 @@ int main(int argc, char* argv[]){
         continue;
     }
 
-        cout << "Client connected!" << endl;
+        logger.log("Listener","Client connected!");
 
         // Try to create a worker thread for this client.
         std::thread worker;
@@ -402,8 +388,7 @@ int main(int argc, char* argv[]){
         } catch (const std::system_error& e) {
 
             // Report the reason the thread could not be created.
-            std::cerr << "Failed to create worker thread: "
-                    << e.what() << std::endl;
+            logger.log("Listener", "Failed to created worker thread:" + e.code().message() );;
 
             // No worker was created, so the main thread
             // is still responsible for closing this socket.

@@ -1,3 +1,4 @@
+# Dummy file to mock an authorizer. It only echoes back whatever message it recieves
 import socketserver
 
 class EchoHandler(socketserver.BaseRequestHandler):
@@ -9,7 +10,7 @@ class EchoHandler(socketserver.BaseRequestHandler):
         while True:
 
             data = self.request.recv(4096)
-
+        
             if not data:
                 break
 
