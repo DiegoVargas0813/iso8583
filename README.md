@@ -1,5 +1,27 @@
 # TCP Gateway — ISO 8583
 
+## Assignment questions
+
+### 1. Why can one recv() return only part of an ISO 8583 message?
+
+TCP is a byte-stream protocol and does not preserve application message boundaries. A recv() call returns the bytes currently available, up to the supplied buffer size. An ISO 8583 message can therefore arrive across multiple reads, or a single read can contain bytes from multiple messages. The gateway forwards the actual number of bytes received without assuming that a read contains a complete message.
+
+### 2. What is the difference between the listening socket and an accepted socket?
+
+The listening socket waits for incoming connection requests on a specific address and port. When accept() succeeds, it returns a new connected socket used to communicate with that particular client. The listening socket remains available to accept other connections.
+
+### 3. Why does a successful send() not always mean that all requested bytes were sent?
+
+The operating system may accept fewer bytes than requested, for example because of available socket buffer capacity or an interruption after partial progress. The return value indicates how many bytes were accepted. The gateway uses send_all() to track this count and continue sending the remaining bytes until the complete buffer has been accepted or an error occurs. This does not guarantee that the receiving application has processed the data.
+
+### 4. How can the gateway serve several long-lived client connections concurrently?
+
+The main thread accepts incoming connections and creates an independent worker thread for each client. Each worker manages its own client and authorizer sockets and uses poll() to monitor both directions. This allows multiple sessions to remain active without waiting for another client's session to finish.
+
+### 5. When one authorizer connection fails, what should happen to the other active clients?
+
+Only the session associated with the failed authorizer connection should terminate. Its worker closes both connected sockets and releases its resources. Other clients should continue communicating through their own independent sessions, and the main thread should continue accepting new connections.
+
 ## Project overview
 
 This project implements a multithreaded TCP gateway in C++17 using POSIX sockets. Its purpose is to act as an intermediary between clients and an ISO 8583 authorizer, forwarding data in both directions without modifying its contents.
@@ -156,27 +178,6 @@ Start the course authorizer on port 8600, start the gateway listening on port 85
 
 Record the exact simulator commands, framing, request MTI, response MTI, DE39, and observed result here after execution. The public test results do not establish that this separate integration test has passed.
 
-## Assignment questions
-
-### 1. Why can one recv() return only part of an ISO 8583 message?
-
-TCP is a byte-stream protocol and does not preserve application message boundaries. A recv() call returns the bytes currently available, up to the supplied buffer size. An ISO 8583 message can therefore arrive across multiple reads, or a single read can contain bytes from multiple messages. The gateway forwards the actual number of bytes received without assuming that a read contains a complete message.
-
-### 2. What is the difference between the listening socket and an accepted socket?
-
-The listening socket waits for incoming connection requests on a specific address and port. When accept() succeeds, it returns a new connected socket used to communicate with that particular client. The listening socket remains available to accept other connections.
-
-### 3. Why does a successful send() not always mean that all requested bytes were sent?
-
-The operating system may accept fewer bytes than requested, for example because of available socket buffer capacity or an interruption after partial progress. The return value indicates how many bytes were accepted. The gateway uses send_all() to track this count and continue sending the remaining bytes until the complete buffer has been accepted or an error occurs. This does not guarantee that the receiving application has processed the data.
-
-### 4. How can the gateway serve several long-lived client connections concurrently?
-
-The main thread accepts incoming connections and creates an independent worker thread for each client. Each worker manages its own client and authorizer sockets and uses poll() to monitor both directions. This allows multiple sessions to remain active without waiting for another client's session to finish.
-
-### 5. When one authorizer connection fails, what should happen to the other active clients?
-
-Only the session associated with the failed authorizer connection should terminate. Its worker closes both connected sockets and releases its resources. Other clients should continue communicating through their own independent sessions, and the main thread should continue accepting new connections.
 
 ## Repository layout
 
