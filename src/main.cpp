@@ -117,8 +117,7 @@ void relay_data(int clientSocket, int authorizerSocket) {
     sockets[1].fd = authorizerSocket;
     sockets[1].events = POLLIN;
 
-    std::cout << "Starting bidirectional relay..."
-              << std::endl;
+    logger.log("Worker","Starting bidirectional relay...");
 
     // Keep forwarding data while the session is active.
     while (true) {
@@ -160,8 +159,7 @@ void relay_data(int clientSocket, int authorizerSocket) {
             } else if (bytesReceived == 0) {
 
                 // recv() returning 0 means the client disconnected.
-                std::cout << "Client disconnected."
-                          << std::endl;
+                logger.log("Worker","Client disconnected");
                 break;
 
             } else {
