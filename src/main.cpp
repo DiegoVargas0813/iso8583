@@ -1,408 +1,47 @@
+#include "gateway.hpp"
+
+#include <boost/asio.hpp>
 #include <iostream>
-#include <cerrno>
+#include <stdexcept>
 #include <string>
-#include <cstdlib>
-#include <thread>
-#include <system_error>
-#include <chrono>
-#include <cstdint>
-#include <cstdio>
-#include "../include/logger.hpp"
 
-// Networking Libraries
-#include <netinet/in.h>
-#include <arpa/inet.h>
-#include <unistd.h>
-#include <poll.h>
-#include <sys/socket.h>
+namespace {
 
-using namespace std;
+// Convert an IPv4:port command-line argument into an Asio endpoint.
+payment_gateway::Gateway::tcp::endpoint parse_endpoint(const std::string& text) {
+    const auto colon = text.find(':');
+    if (colon == std::string::npos || text.find(':', colon + 1) != std::string::npos)
+        throw std::runtime_error("Expected IPv4:port: " + text);
 
-Logger logger;
+    const auto host = text.substr(0, colon);
+    const auto port_text = text.substr(colon + 1);
+    if (port_text.empty() || port_text.find_first_not_of("0123456789") != std::string::npos)
+        throw std::runtime_error("Invalid port: " + port_text);
 
-int connect_authorizer(const sockaddr_in& authAddr) {
+    unsigned long port = 0;
+    try { port = std::stoul(port_text); }
+    catch (const std::exception&) { throw std::runtime_error("Invalid port: " + port_text); }
+    if (port == 0 || port > 65535) throw std::runtime_error("Port out of range");
 
-    // 1. Create a TCP socket.
-    int authorizerSocket = socket(AF_INET, SOCK_STREAM, 0);
-
-    if (authorizerSocket == -1) {
-        logger.log("Authorizer", "Authorizer socket error");
-        return -1;
-    }
-
-    // 2. Connect to the authorizer using its address.
-    if (connect(authorizerSocket,
-                reinterpret_cast<const sockaddr*>(&authAddr),
-                sizeof(authAddr)) == -1) {
-        logger.log("Authorizer", "Authorizer connect error");
-
-        // The connection failed, so release the socket.
-        close(authorizerSocket);
-
-        return -1;
-    }
-
-    logger.log("Authorizer","Connected to authorizer!");
-
-    return authorizerSocket;
+    boost::system::error_code error;
+    const auto address = boost::asio::ip::make_address_v4(host, error);
+    if (error) throw std::runtime_error("Invalid IPv4 address: " + host);
+    return {address, static_cast<unsigned short>(port)};
 }
 
-// --------------------------------------------------
-// Send all bytes through a socket.
-// Returns true if every byte was sent,
-// or false if an error occurs.
-// --------------------------------------------------
-bool send_all(int socket, const char* data, size_t length) {
+} // namespace
 
-    // Keep track of how many bytes have been sent.
-    size_t totalSent = 0;
-
-    // Continue until every byte has been sent.
-    while (totalSent < length) {
-
-        // Try to send the remaining bytes.
-        ssize_t bytesSent = send(
-            socket,
-            data + totalSent,
-            length - totalSent,
-            MSG_NOSIGNAL
-        );
-
-        // A negative result indicates an error.
-        if (bytesSent == -1) {
-
-            // Interrupted system calls can be retried.
-            if (errno == EINTR) {
-                continue;
-            }
-            logger.log("Sender", "Send error");
-            return false;
-        }
-
-        // A zero result means no progress was made.
-        if (bytesSent == 0) {
-            logger.log("Sender", "Send return 0. Connection may be closed.");
-            return false;
-        }
-
-        // Update the number of bytes successfully sent.
-        totalSent += static_cast<size_t>(bytesSent);
-    }
-
-    return true;
-}
-
-/*--------------------------------------------------
-Forward data in both directions between the client and the authorizer.
-Returns when either side disconnects or an error occurs.
---------------------------------------------------
-*/ 
-void relay_data(int clientSocket, int authorizerSocket) {
-
-    // Buffer used to temporarily store received bytes.
-    // We do not interpret or modify these bytes.
-    char buffer[4096];
-
-    // Describe the two sockets that poll() must monitor.
-    pollfd sockets[2]{};
-
-    // First socket: client.
-    sockets[0].fd = clientSocket;
-    sockets[0].events = POLLIN;
-
-    // Second socket: authorizer.
-    sockets[1].fd = authorizerSocket;
-    sockets[1].events = POLLIN;
-
-    logger.log("Worker","Starting bidirectional relay...");
-
-    // Keep forwarding data while the session is active.
-    while (true) {
-
-        // Wait until at least one socket has an event.
-        int result = poll(sockets, 2, -1);
-
-        if (result == -1) {
-
-            // Retry if the system call was interrupted.
-            if (errno == EINTR) {
-                continue;
-            }
-            logger.log("Worker", "poll error");
-            break;
-        }
-
-        // Check the client socket.
-        if (sockets[0].revents & (POLLIN | POLLHUP)) {
-
-            ssize_t bytesReceived = recv(
-                clientSocket,
-                buffer,
-                sizeof(buffer),
-                0
-            );
-
-            if (bytesReceived > 0) {
-
-                // Forward client data to the authorizer.
-                if (!send_all(
-                        authorizerSocket,
-                        buffer,
-                        static_cast<size_t>(bytesReceived))) {
-                    break;
-                }
-
-            } else if (bytesReceived == 0) {
-
-                // recv() returning 0 means the client disconnected.
-                logger.log("Worker","Client disconnected");
-                break;
-
-            } else {
-
-                if (errno == EINTR) {
-                    continue;
-                }
-
-                
-                logger.log("Worker","recv from client");
-                break;
-            }
-        }
-
-        // Check the authorizer socket.
-        if (sockets[1].revents & (POLLIN | POLLHUP)) {
-
-            ssize_t bytesReceived = recv(authorizerSocket,buffer,sizeof(buffer),0);
-
-            if (bytesReceived > 0) {
-
-                // Forward authorizer data back to the client.
-                if (!send_all(
-                        clientSocket,
-                        buffer,
-                        static_cast<size_t>(bytesReceived))) {
-                    break;
-                }
-
-            } else if (bytesReceived == 0) {
-
-                // recv() returning 0 means the authorizer disconnected.
-                logger.log("Worker","Authorizer disconnected.");
-                break;
-
-            } else {
-
-                if (errno == EINTR) {
-                    continue;
-                }
-
-            logger.log("Worker","recv from authorizer");
-                break;
-            }
-        }
-
-        // Check for socket errors or invalid descriptors.
-        if ((sockets[0].revents & (POLLERR | POLLNVAL)) ||
-            (sockets[1].revents & (POLLERR | POLLNVAL))) {
-
-            logger.log("Worker", "Socker error detected by poll()");
-            break;
-        }
-    }
-
-    logger.log("Worker", "Relay session ended.");
-}
-
-int parse_address(const string& input, sockaddr_in& addr, const string& label ){
-    size_t separator = input.find(':');
-
-    // Validate separator exists and is not at either end of the input.
-    if(separator == string::npos || separator == 0 ||  separator == input.size() -1 || input.find(':', separator + 1) != std::string::npos){
-
-        logger.log("Command", "Invalid " + label + " address format: " + input);
-        return false;
-    }
-
-    // Extract the IP and Port
-    string ip = input.substr(0, separator); //Everything before separator
-    string portText = input.substr(separator + 1); //Everything after separator.
-
-
-    // Conver the port from text to integer
-    char* end = nullptr;
-    errno = 0;
-
-    long port = strtol(portText.c_str(), &end, 10);
-
-    // Validate the port
-    if (errno == ERANGE || end == portText.c_str() || *end != '\0' || port < 1 || port > 65545){
-        logger.log("Command","Invalid port in " + label + " address: " + portText);
-        return false;
-    }
-
-    // Initialize the IPv4 address structure.
-    addr = {};
-
-    addr.sin_family = AF_INET;
-
-    // Convert the textual IP address into binary format.
-    if (inet_pton(AF_INET, ip.c_str(), &addr.sin_addr) != 1) {
-        logger.log("Command","Invalid IPv4 address in " + label + ": " + ip);
-        return false;
-    }
-
-    // Convert the port into network byte order.
-    addr.sin_port = htons(static_cast<uint16_t>(port));
-
-    return true;
-
-}
-
-
-// --------------------------------------------------
-// Handle an individual client session.
-// Each session runs in its own worker thread.
-// --------------------------------------------------
-void handle_session(int clientSocket, sockaddr_in authAddr) {
-
-    logger.log("Worker","Client session started.");
-
-    // Establish a dedicated authorizer connection.
-    int authorizerSocket = connect_authorizer(authAddr);
-
-    // If the connection fails, close the client socket
-    // and terminate only this session.
-    if (authorizerSocket == -1) {
-
-        logger.log("Authorizer","Could not connect to authorizer.");
-        close(clientSocket);
-        return;
-    }
-
-    // Forward data until the session ends.
-    relay_data(clientSocket, authorizerSocket);
-
-    // Release both sockets owned by this session.
-    close(authorizerSocket);
-    close(clientSocket);
-
-    logger.log("Worker","Client session ended.");
-}
-
-int main(int argc, char* argv[]){
-
-
-    // Validate argument count
+int main(int argc, char* argv[]) {
     if (argc != 3) {
-        cerr << "Usage: " << argv[0] << " <listen_ip:port> <authorizer_ip:port>" << endl;
+        std::cerr << "Usage: gateway LISTEN_IPV4:PORT AUTHORIZER_IPV4:PORT\n";
+        return 2;
+    }
+
+    try {
+        payment_gateway::Gateway gateway(parse_endpoint(argv[1]), parse_endpoint(argv[2]));
+        gateway.run();
+    } catch (const std::exception& error) {
+        std::cerr << "gateway: " << error.what() << '\n';
         return 1;
     }
-
-    // Validate both addreses
-    sockaddr_in listenAddr{};
-    sockaddr_in authAddr{};
-
-    if (!parse_address(argv[1], listenAddr, "listening") ||
-        !parse_address(argv[2], authAddr, "authorizer")) {
-
-        return 1;
-    }
-
-    
-    cout << "Listening address: " << argv[1] << std::endl;
-    cout << "Authorizer address: " << argv[2] << std::endl;
-
-    //Create the listening socket
-    int listener_socket = socket(AF_INET, SOCK_STREAM, 0);
-
-    if(listener_socket == -1){
-        logger.log("Listener","socket");
-        return 1;
-    }
-
-    // Initialize address (Now handled in parse address)
-    /*
-    sockaddr_in addr{}; // Connection class declaration
-    addr.sin_family = AF_INET; // Conneciton IPv4
-    addr.sin_port = htons(8500); // Port in the network byte order
-    inet_pton(AF_INET, "0.0.0.0", &addr.sin_addr);  // returns 1 if the address is valid
-    */
-
-    int yes = 1; //Surname for 1
-
-    //Allow the port to be reused after restarting the server.
-    setsockopt(listener_socket, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes); 
-
-    // Bind the socket to the configured IP and port
-    bind(listener_socket, reinterpret_cast<sockaddr*>(&listenAddr),sizeof listenAddr);
-
-    logger.log("Server","Server bound to port 8500");
-
-    // Prepare to connect socket with a maximum amount of connections.
-    listen(listener_socket, 64);
-    
-    logger.log("","Server is listening...");
-    
-    // Constant listening
-    while (true) {
-
-        int client = accept(listener_socket, nullptr, nullptr);
-
-    if (client == -1) {
-
-        // Interrupted system call: retry immediately.
-        if (errno == EINTR) {
-            continue;
-        }
-
-        // Invalid listening socket: stop the server.
-        if (errno == EBADF ||
-            errno == EINVAL ||
-            errno == ENOTSOCK) {
-
-            logger.log("Listener","Fatal accept error");
-            break;
-        }
-
-        // Other errors may be temporary.
-        logger.log("Listener","Accept");
-
-        // Avoid continuously retrying without a delay.
-        std::this_thread::sleep_for(
-            std::chrono::milliseconds(100)
-        );
-
-        continue;
-    }
-
-        logger.log("Listener","Client connected!");
-
-        // Try to create a worker thread for this client.
-        std::thread worker;
-
-        try {
-
-            worker = std::thread(handle_session, client, authAddr);
-
-        } catch (const std::system_error& e) {
-
-            // Report the reason the thread could not be created.
-            logger.log("Listener", "Failed to created worker thread:" + e.code().message() );;
-
-            // No worker was created, so the main thread
-            // is still responsible for closing this socket.
-            close(client);
-
-            // Continue accepting other clients.
-            continue;
-        }
-
-        // Transfer session execution to the independent worker.
-        worker.detach();
-    }
-
-    close(listener_socket);
-
-    return 0;
 }
