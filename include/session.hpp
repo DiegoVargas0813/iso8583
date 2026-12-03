@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <memory>
 #include <string>
+#include "database.hpp"
 namespace payment_gateway {
 namespace asio = boost::asio;
 using tcp = asio::ip::tcp;
@@ -13,6 +14,7 @@ public:
     tcp::socket& client();
     void start();
 private:
+    std::unique_ptr<Database> database_;
     void read_client();
     void read_authorizer();
     static void half_close(tcp::socket& socket);
