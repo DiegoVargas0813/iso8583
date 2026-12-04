@@ -3,6 +3,8 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <cstdlib>
+#include <string>
 
 namespace payment_gateway {
 namespace {
@@ -13,6 +15,31 @@ void sqlite_check(sqlite3* db, int status, const char* operation) {
 void stmt_check(sqlite3_stmt* stmt, int status, const char* op) {
     if (status != SQLITE_OK) sqlite_check(sqlite3_db_handle(stmt), status, op);
 }
+int database_timeout_ms() {
+    constexpr int default_timeout = 400;
+
+    const char* value =
+        std::getenv("ISO8583_DB_TIMEOUT_MS");
+
+    if (!value || !*value)
+        return default_timeout;
+
+    try {
+        std::size_t consumed = 0;
+        const int timeout = std::stoi(value, &consumed);
+
+        // Require a valid, bounded timeout.
+        if (consumed == std::string(value).size() &&
+            timeout > 0 && timeout <= 60000) {
+            return timeout;
+        }
+    }
+    catch (const std::exception&) {
+        // Fall back to the default configuration.
+    }
+
+    return default_timeout;
+}
 }
 Database::Database(const std::string& filename) {
     int status=sqlite3_open_v2(filename.c_str(),&db_,SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE,nullptr);
@@ -22,7 +49,11 @@ Database::Database(const std::string& filename) {
         db_=nullptr;
         throw DatabaseError("open database: "+err);
     }
-    sqlite_check(db_,sqlite3_busy_timeout(db_,400),"busy timeout");
+    sqlite_check(
+    db_,
+    sqlite3_busy_timeout(db_, database_timeout_ms()),
+    "busy timeout"
+);
 }
 Database::~Database() noexcept {if(db_) (void)sqlite3_close(db_);}
 Statement Database::prepare(const std::string& sql) {
