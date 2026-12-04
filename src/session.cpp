@@ -5,86 +5,109 @@
 #include <string>
 #include <algorithm>
 #include <unistd.h>
-#include <cstdlib>
 #include <ctime>
-#include <iomanip>
-#include <sstream>
+#include <cstdlib>
+#include <cstdint>
+#include <memory>
 namespace payment_gateway {
-
-static std::string utc_timestamp() {
-    const std::time_t now = std::time(nullptr);
-    std::tm utc{};
-    gmtime_r(&now, &utc);
-
-    std::ostringstream result;
-    result << std::put_time(&utc, "%Y-%m-%dT%H:%M:%SZ");
-
-    return result.str();
+namespace {
+std::string now_utc() {
+    const auto t=std::time(nullptr);
+    std::tm tm{};
+    gmtime_r(&t,&tm);
+    char buffer[32];
+    std::strftime(buffer,sizeof(buffer),"%Y-%m-%dT%H:%M:%SZ",&tm);
+    return buffer;
 }
-
-
-static std::string format_date(const std::string& date) {
-    if (date.size() != 4 ||
-        date.find_first_not_of("0123456789") != std::string::npos) {
-        throw DatabaseError("Invalid transaction date");
+std::string transaction_date(const std::string& mmdd) {
+    if(mmdd.size()!=4 || mmdd.find_first_not_of("0123456789")!=std::string::npos)
+        throw DatabaseError("invalid transaction date");
+    const int mm=std::stoi(mmdd.substr(0,2)),dd=std::stoi(mmdd.substr(2,2));
+    if(mm<1||mm>12||dd<1||dd>31)throw DatabaseError("invalid transaction date");
+    std::time_t current=std::time(nullptr);
+    std::tm now{};gmtime_r(&current,&now);
+    std::tm candidate=now;
+    candidate.tm_mon=mm-1;candidate.tm_mday=dd;
+    candidate.tm_hour=12;candidate.tm_min=0;candidate.tm_sec=0;
+    candidate.tm_isdst=0;
+    std::time_t timestamp=timegm(&candidate);
+    if(timestamp>current+15552000) candidate.tm_year-=1;
+    else if(timestamp<current-15552000)candidate.tm_year+=1;
+    candidate.tm_hour=12;
+    timestamp=timegm(&candidate);
+    std::tm checked{};gmtime_r(&timestamp,&checked);
+    if(checked.tm_mon!=mm-1||checked.tm_mday!=dd)throw DatabaseError("invalid transaction date");
+    char result[11];std::strftime(result,sizeof(result),"%Y-%m-%d",&checked);
+    return result;
+}
+std::string right_trim(std::string v) {
+    while(!v.empty() && v.back()==' ')v.pop_back();
+    return v;
+}
+}
+void Session::record_transaction(const ParsedMessage& msg, const char* direction) {
+    if(!database_)return;
+    static constexpr struct {const char* req;const char* response;const char* op;} types[]={
+        {"0100","0110","AUTHORIZATION"},
+        {"0200","0210","FINANCIAL"},
+        {"0220","0230","ADVICE"},
+        {"0420","0430","REVERSAL"}
+    };
+    const bool is_request=std::string(direction)=="request";
+    const char* operation=nullptr;
+    for(const auto& type:types){
+        if(msg.mti==(is_request?type.req:type.response)) {operation=type.op;break;}
     }
-
-    const std::time_t now = std::time(nullptr);
-    std::tm utc{};
-    gmtime_r(&now, &utc);
-
-    int year = utc.tm_year + 1900;
-
-    // Resolve transactions around the year boundary.
-    int month = std::stoi(date.substr(0, 2));
-
-    if (utc.tm_mon == 0 && month == 12)
-        --year;
-    else if (utc.tm_mon == 11 && month == 1)
-        ++year;
-
-    return std::to_string(year) + "-" +
-           date.substr(0, 2) + "-" + date.substr(2, 2);
-}
-
-static std::string trim_right(std::string value) {
-    value.erase(value.find_last_not_of(' ') + 1);
-    return value;
-}
-
-static std::string get_operation(const std::string& mti) {
-    if (mti == "0100" || mti == "0110")
-        return "AUTHORIZATION";
-
-    if (mti == "0200" || mti == "0210")
-        return "FINANCIAL";
-
-    if (mti == "0220" || mti == "0230")
-        return "ADVICE";
-
-    if (mti == "0420" || mti == "0430")
-        return "REVERSAL";
-
-    return "";
-}
-
-static bool is_financial_request(const std::string& mti) {
-    return mti == "0100" || mti == "0200" ||
-           mti == "0220" || mti == "0420";
-}
-
-static bool is_financial_response(const std::string& mti) {
-    return mti == "0110" || mti == "0210" ||
-           mti == "0230" || mti == "0430";
-}
-
-static std::string get_field(const ParsedMessage& message,
-                             unsigned de) {
-    if (de >= message.present.size() || !message.present[de]) {
-        return "";
+    if(!operation)return;
+    if(!msg.present[11]||!msg.present[37]||!msg.present[13])return;
+    const std::string& stan=msg.fields[11];
+    const std::string& rrn=msg.fields[37];
+    const std::string day=transaction_date(msg.fields[13]);
+    auto tx=database_->begin_transaction();
+    if(is_request){
+        auto existing=database_->prepare(
+            "SELECT id FROM transactions WHERE stan=:stan AND rrn=:rrn "
+            "AND transaction_date=:day AND operation=:operation LIMIT 1");
+        existing.bind(":stan",std::string_view(stan));
+        existing.bind(":rrn",std::string_view(rrn));
+        existing.bind(":day",std::string_view(day));
+        existing.bind(":operation",std::string_view(operation));
+        if(existing.step()) {tx.commit();return;}
+        if(!msg.present[4])return;
+        const auto amount=static_cast<std::int64_t>(std::stoll(msg.fields[4]));
+        auto insert=database_->prepare(
+            "INSERT INTO transactions(stan,rrn,transaction_date,cardholder_ref,merchant_ref,"
+            "operation,amount_minor,currency,status,outcome_code,created_at,completed_at) "
+            "VALUES(:stan,:rrn,:day,NULL,:merchant,:op,:amount,:currency,'PENDING',NULL,:created,NULL)");
+        insert.bind(":stan",std::string_view(stan));
+        insert.bind(":rrn",std::string_view(rrn));
+        insert.bind(":day",std::string_view(day));
+        insert.bind(":merchant",std::string_view(msg.present[42]?right_trim(msg.fields[42]):""));
+        insert.bind(":op",std::string_view(operation));
+        insert.bind(":amount",amount);
+        insert.bind(":currency",std::string_view(msg.present[49]?msg.fields[49]:""));
+        const std::string received=now_utc();
+        insert.bind(":created",std::string_view(received));
+        (void)insert.step();
+    } else {
+        if(!msg.present[39])return;
+        auto update=database_->prepare(
+            "UPDATE transactions SET status=:status, outcome_code=:code,completed_at=:completed "
+            "WHERE id=(SELECT id FROM transactions WHERE stan=:stan AND rrn=:rrn "
+            "AND transaction_date=:day AND operation=:operation ORDER BY id DESC LIMIT 1) "
+            "AND status='PENDING'");
+        const std::string status=msg.fields[39]=="00"?"APPROVED":"DECLINED";
+        update.bind(":status",std::string_view(status));
+        update.bind(":code",std::string_view(msg.fields[39]));
+        const std::string completed=now_utc();
+        update.bind(":completed",std::string_view(completed));
+        update.bind(":stan",std::string_view(stan));
+        update.bind(":rrn",std::string_view(rrn));
+        update.bind(":day",std::string_view(day));
+        update.bind(":operation",std::string_view(operation));
+        (void)update.step();
     }
-
-    return message.fields[de];
+    tx.commit();
 }
 
 void Session::observe_frames(std::string& pending,const char* data,std::size_t size,const char* direction) {
@@ -101,179 +124,24 @@ void Session::observe_frames(std::string& pending,const char* data,std::size_t s
         const std::string payload=pending.substr(header_size,length);
         try {
             const auto message=parser.parse(payload);
-            const auto operation = get_operation(message.mti);
-
-            if (database_ && !operation.empty()) {
-                if (is_financial_request(message.mti)) {
-                    const auto stan = get_field(message, 11);
-                    const auto rrn = get_field(message, 37);
-                    const auto date = get_field(message, 13);
-                    const auto merchant = get_field(message, 42);
-                    const auto amount = get_field(message, 4);
-                    const auto currency = get_field(message, 49);
-
-                    // Required correlation fields.
-                    if (stan.empty() || rrn.empty() || date.empty()) {
-                        log("Missing transaction correlation fields");
-                    }
-                    else {
-                        try {
-                            // Acquire the write lock before checking for duplicates.
-                            auto transaction = database_->begin_transaction();
-
-                            auto check = database_->prepare(
-                                "SELECT id FROM transactions "
-                                "WHERE stan = :stan "
-                                "AND rrn = :rrn "
-                                "AND transaction_date = :day "
-                                "AND operation = :operation"
-                            );
-
-                            check.bind(":stan", stan);
-                            check.bind(":rrn", rrn);
-                            check.bind(":day", format_date(date));
-                            check.bind(":operation", operation);
-
-                            const bool exists = check.step();
-                            check.reset();
-                            if (!exists) {
-                                auto st = database_->prepare(
-                                    "INSERT INTO transactions ("
-                                    "stan, rrn, transaction_date, merchant_ref, "
-                                    "operation, amount_minor, currency, status, created_at"
-                                    ") VALUES ("
-                                    ":stan, :rrn, :day, :merchant, "
-                                    ":operation, :amount, :currency, 'PENDING', :created"
-                                    ")"
-                                );
-
-                                st.bind(":stan", stan);
-                                st.bind(":rrn", rrn);
-                                st.bind(":day", format_date(date));
-                                constexpr int kMerchant = 4;
-
-                                const auto merchant_ref = trim_right(merchant);
-
-                                if (merchant_ref.empty()) {
-                                    st.bind_null(kMerchant);
-                                }
-                                else {
-                                    st.bind(":merchant", merchant_ref);
-                                }
-                                st.bind(":operation", operation);
-                                constexpr int kCurrency = 7;
-
-                                if (currency.empty()) {
-                                    st.bind_null(kCurrency);
-                                }
-                                else {
-                                    st.bind(":currency", currency);
-                                }
-                                st.bind(":created", utc_timestamp());
-
-                                if (amount.empty()) {
-                                    constexpr int kAmount = 6;
-                                    st.bind_null(kAmount);
-                                }
-                                else {
-                                    if (amount.find_first_not_of("0123456789")
-                                        != std::string::npos) {
-                                        throw DatabaseError("Invalid transaction amount");
-                                    }
-
-                                    st.bind(":amount", std::stoll(amount));
-                                }
-
-                                st.step();
-
-                                log("PENDING transaction inserted");
-                            } else {
-                                log("Duplicate transaction detected");
-                            }
-                            transaction.commit();
-                        }
-                        catch (const std::exception&) {
-                            log("Transaction insertion failed");
-                        }
-                    }
-                }
-                else if (is_financial_response(message.mti)) {
-                    const auto stan = get_field(message, 11);
-                    const auto rrn = get_field(message, 37);
-                    const auto date = get_field(message, 13);
-                    const auto code = get_field(message, 39);
-
-                    if (stan.empty() || rrn.empty() ||
-                        date.empty() || code.size() != 2) {
-                        log("Missing response correlation fields or invalid code");
-                    }
-                    else {
-                        try {
-                            const std::string status =
-                                code == "00" ? "APPROVED" : "DECLINED";
-
-                            auto st = database_->prepare(
-                                "UPDATE transactions SET "
-                                "status = :status, "
-                                "outcome_code = :code, "
-                                "completed_at = :completed "
-                                "WHERE stan = :stan "
-                                "AND rrn = :rrn "
-                                "AND transaction_date = :day "
-                                "AND operation = :operation "
-                                "AND status = 'PENDING' "
-                                "AND ("
-                                    "SELECT COUNT(*) FROM transactions "
-                                    "WHERE stan = :stan "
-                                    "AND rrn = :rrn "
-                                    "AND transaction_date = :day "
-                                    "AND operation = :operation"
-                                ") = 1"
-                            );
-
-                            st.bind(":status", status);
-                            st.bind(":code", code);
-                            st.bind(":completed", utc_timestamp());
-                            st.bind(":stan", stan);
-                            st.bind(":rrn", rrn);
-                            st.bind(":day", format_date(date));
-                            st.bind(":operation", operation);
-
-                            st.step();
-
-                            if (database_->changes() == 0) {
-                                log("No matching pending transaction");
-                            }
-                            else {
-                                log("Transaction updated: " + status);
-                            }
-                        }
-                        catch (const std::exception&) {
-                            log("Transaction update failed");
-                        }
-                    }
-                }
-            }
+            // DAY 4 TODO: persist request/response business data here.
+            // Read ISO8583_DB_PATH (same file across workers), own a per-worker
+            // Database, and correlate by STAN + RRN + transaction_date.
+            // Never block forwarding on SQLite failure or log sensitive fields.
+            try { record_transaction(message,direction); }
+            catch(const std::exception& error){log(std::string("Database persistence failed: ")+error.what());}
             const auto count=std::count(message.present.begin(),message.present.end(),true);
             log(std::string(direction)+" ISO8583 MTI="+message.mti+" fields="+std::to_string(count));
         } catch(const ParseError& error) {log(std::string(direction)+" unparsed ISO8583 frame: "+error.what());}
         pending.erase(0,header_size+length);
     }
 }
-Session::Session(asio::io_context& io, tcp::endpoint destination)
-    : client_(io), authorizer_(io), destination_(destination) {
-
-    // Retrieve the database path from the environment.
-    const char* path = std::getenv("ISO8583_DB_PATH");
-
-    if (path != nullptr && *path != '\0') {
-        try {
-            database_ = std::make_unique<Database>(path);
-            log("Database connection established");
-        }
-        catch (const std::exception&) {
-            log("Database connection failed");
-        }
+Session::Session(asio::io_context& io,tcp::endpoint destination)
+    : client_(io),authorizer_(io),destination_(destination) {
+    const char* path=std::getenv("ISO8583_DB_PATH");
+    if(path && *path) {
+        try {database_=std::make_unique<Database>(path);}
+        catch(const std::exception& error){log(std::string("Database unavailable: ")+error.what());}
     }
 }
 tcp::socket& Session::client(){return client_;}

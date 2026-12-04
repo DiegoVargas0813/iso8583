@@ -17,12 +17,35 @@ if(BUILD_TESTING)
   add_executable(test_parser tests/test_parser.cpp)
   target_link_libraries(test_parser PRIVATE iso8583_parser)
   add_test(NAME parser_complete COMMAND test_parser)
+  add_executable(test_compose tests/test_compose.cpp)
+  target_link_libraries(test_compose PRIVATE iso8583_parser)
+  add_test(NAME composer_complete COMMAND test_compose)
 endif()
 
-# Day 4 infrastructure skeleton: intentionally incomplete.
+# Completed Day 4 persistence layer, preserved unchanged for Day 5.
 find_package(SQLite3 REQUIRED)
 add_library(database STATIC src/database.cpp)
 target_compile_features(database PUBLIC cxx_std_17)
 target_include_directories(database PUBLIC include)
 target_link_libraries(database PUBLIC SQLite::SQLite3)
 target_link_libraries(gateway PRIVATE database)
+
+if(BUILD_TESTING)
+  add_executable(test_database_wrapper tests/test_database_wrapper.cpp)
+  target_link_libraries(test_database_wrapper PRIVATE database)
+  foreach(case connection bound rollback commit moves reject_tail)
+    add_test(NAME sqlite_${case} COMMAND test_database_wrapper ${case})
+  endforeach()
+
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  add_test(NAME proxy_tcp_integration
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gateway_integration.py
+      --gateway $<TARGET_FILE:gateway>)
+  foreach(case authorized declined pending network reversal parallel)
+    add_test(NAME persistence_${case}
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/public/test_persistence.py
+        --gateway $<TARGET_FILE:gateway> --case ${case})
+  endforeach()
+endif()
